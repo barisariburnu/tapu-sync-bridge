@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tapu MDB Senkronizasyon</title>
+  <style>
+    :root { --bg:#0b1020; --card:#141b34; --text:#eef2ff; --muted:#9aa4c7; --ok:#34d399; --warn:#fbbf24; --err:#f87171; --line:#2a355f; }
+    *{box-sizing:border-box} body{margin:0;font-family:Inter,Segoe UI,Arial;background:linear-gradient(180deg,#0b1020,#111933);color:var(--text)}
+    .wrap{max-width:980px;margin:32px auto;padding:0 16px}
+    .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px}
+    h1{font-size:22px;margin:0 0 10px} h2{font-size:16px;margin:0 0 12px;color:#c8d1f2}
+    .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    input[type=file]{padding:8px;border:1px dashed var(--line);border-radius:10px;background:#0f1630;color:var(--text)}
+    button{padding:10px 14px;border:0;border-radius:10px;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    .status{font-weight:700}
+    .muted{color:var(--muted);font-size:13px}
+    .pill{display:inline-block;padding:4px 8px;border-radius:999px;border:1px solid var(--line);font-size:12px}
+    .ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
+    .progress{width:100%;height:12px;background:#0f1630;border:1px solid var(--line);border-radius:999px;overflow:hidden}
+    .bar{height:100%;width:0;background:linear-gradient(90deg,#22c55e,#60a5fa);transition:width .2s}
+    pre{white-space:pre-wrap;word-break:break-word;background:#0f1630;border:1px solid var(--line);padding:12px;border-radius:10px;max-height:360px;overflow:auto}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    @media (max-width:800px){.grid{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Tapu Sync Bridge</h1>
+      <div class="muted">Son kullanıcı sadece MDB dosyasını yükler. Sistem tablo oluşturma/güncelleme, eşleştirme ve durum senkronunu otomatik yapar.</div>
+    </div>
+
+    <div class="card">
+      <h2>Dosya Yükleme</h2>
+      <div class="row">
+        <input id="fileInput" type="file" accept=".mdb" />
+        <button id="uploadBtn">Yükle ve Başlat</button>
+        <span id="jobPill" class="pill">Job: -</span>
+      </div>
+      <div style="margin-top:12px" class="row">
+        <span>Durum: <span id="statusText" class="status warn">Bekleniyor</span></span>
+        <span id="timeInfo" class="muted"></span>
+      </div>
+      <div style="margin-top:10px" class="progress"><div id="progressBar" class="bar"></div></div>
+      <div id="progressText" class="muted" style="margin-top:6px">%0</div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Adım Günlüğü (SSE)</h2>
+        <pre id="eventLog">Henüz işlem yok.</pre>
+      </div>
+      <div class="card">
+        <h2>Tablo Sonuçları</h2>
+        <pre id="statsLog">Henüz sonuç yok.</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const uploadBtn = document.getElementById('uploadBtn');
+    const statusText = document.getElementById('statusText');
+    const eventLog = document.getElementById('eventLog');
+    const statsLog = document.getElementById('statsLog');
+    const progressBar = document.getElementById('progressBar');
+    const progressText = document.getElementById('progressText');
+    const jobPill = document.getElementById('jobPill');
+    const timeInfo = document.getElementById('timeInfo');
+
+    let currentJobId = null;
+    let estimatedTotalTables = 0;
+    let finishedTables = 0;
+
+    const setStatus = (text, cls) => {
+      statusText.textContent = text;
+      statusText.className = 'status ' + cls;
+    };
+
+    const appendLine = (target, line) => {
+      const now = new Date().toLocaleTimeString('tr-TR');
+      if (target.textContent.includes('Henüz')) target.textContent = '';
+      target.textContent += `[${now}] ${line}\n`;
+      target.scrollTop = target.scrollHeight;
+    };
+
+    const setProgress = (p) => {
+      const clamped = Math.max(0, Math.min(100, p));
+      progressBar.style.width = clamped + '%';
+      progressText.textContent = `%${clamped.toFixed(0)}`;
+    };
+
+    const startSse = (jobId) => {
+      const es = new EventSource(`/api/jobs/${jobId}/events`);
+
+      es.addEventListener('job', (ev) => {
+        const data = JSON.parse(ev.data);
+        if (data.status === 'running') setStatus('Çalışıyor', 'warn');
+        if (data.status === 'done') {
+          setStatus('Tamamlandı', 'ok');
+          setProgress(100);
+          if (data.stats) {
+            statsLog.textContent = JSON.stringify(data.stats, null, 2);
+          }
+          es.close();
+        }
+        if (data.status === 'failed') {
+          setStatus('Hata', 'err');
+          appendLine(eventLog, `HATA: ${data.error || 'Bilinmeyen hata'}`);
+          es.close();
+        }
+      });
+
+      es.addEventListener('step', (ev) => {
+        const data = JSON.parse(ev.data);
+        if (data.step === 'mdb_tables_discovery') appendLine(eventLog, 'MDB tablo keşfi başladı');
+        if (data.step === 'table_start') {
+          estimatedTotalTables = data.total || estimatedTotalTables;
+          appendLine(eventLog, `Tablo başladı: ${data.table} (${data.index}/${data.total})`);
+          const p = estimatedTotalTables ? (finishedTables / estimatedTotalTables) * 100 : 5;
+          setProgress(Math.max(p, 5));
+        }
+        if (data.step === 'zeminhisse_enrichment') appendLine(eventLog, 'ZeminHisse eşleştirme/zenginleştirme çalışıyor');
+      });
+
+      es.addEventListener('progress', (ev) => {
+        const data = JSON.parse(ev.data);
+        appendLine(eventLog, `Staging: ${data.table} | chunk=${data.chunk} | satır=${data.staged}`);
+      });
+
+      es.addEventListener('table_done', (ev) => {
+        const data = JSON.parse(ev.data);
+        finishedTables += 1;
+        appendLine(eventLog, `Tablo bitti: ${data.table} | +${data.inserted} ~${data.updated} -${data.deactivated}`);
+        const p = estimatedTotalTables ? (finishedTables / estimatedTotalTables) * 100 : 80;
+        setProgress(Math.max(p, 10));
+      });
+
+      es.addEventListener('done', (ev) => {
+        const data = JSON.parse(ev.data);
+        appendLine(eventLog, `İş tamamlandı. Toplam tablo: ${data.tables}`);
+      });
+
+      es.onerror = () => {
+        appendLine(eventLog, 'SSE bağlantısı kapandı/yeniden bağlanıyor.');
+      };
+    };
+
+    uploadBtn.addEventListener('click', async () => {
+      const file = fileInput.files?.[0];
+      if (!file) {
+        alert('Lütfen bir .mdb dosyası seçin');
+        return;
+      }
+      if (!file.name.toLowerCase().endsWith('.mdb')) {
+        alert('Sadece .mdb dosyası yükleyebilirsiniz');
+        return;
+      }
+
+      uploadBtn.disabled = true;
+      eventLog.textContent = 'Yükleme başlatıldı...\n';
+      statsLog.textContent = 'Henüz sonuç yok.';
+      setStatus('Yükleniyor', 'warn');
+      setProgress(2);
+      finishedTables = 0;
+      estimatedTotalTables = 0;
+
+      const form = new FormData();
+      form.append('file', file);
+
+      try {
+        const res = await fetch('/api/jobs', { method: 'POST', body: form });
+        if (!res.ok) {
+          const err = await res.text();
+          throw new Error(err || 'Yükleme başarısız');
+        }
+
+        const data = await res.json();
+        currentJobId = data.jobId;
+        jobPill.textContent = `Job: ${currentJobId}`;
+        timeInfo.textContent = `Oluşturuldu: ${new Date(data.createdAt).toLocaleString('tr-TR')}`;
+        appendLine(eventLog, `Job oluşturuldu: ${currentJobId}`);
+        setStatus('Kuyrukta', 'warn');
+        setProgress(5);
+        startSse(currentJobId);
+      } catch (e) {
+        setStatus('Hata', 'err');
+        appendLine(eventLog, `Yükleme hatası: ${e.message || e}`);
+      } finally {
+        uploadBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

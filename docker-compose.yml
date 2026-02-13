@@ -1,0 +1,19 @@
+services:
+  tapu-sync:
+    build: .
+    container_name: tapu-sync
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      APP_NAME: tapu-sync-bridge
+      LOG_LEVEL: INFO
+      UPLOAD_DIR: /data/uploads
+      CHUNK_SIZE: 5000
+      TARGET_PG_DSN: ${TARGET_PG_DSN:-postgresql://postgres:postgres@target-db:5432/target}
+      TARGET_SCHEMA: public
+      SOURCE_PG_DSN: ${SOURCE_PG_DSN:-postgresql://postgres:postgres@source-db:5432/tkgm}
+      SOURCE_SCHEMA: public
+      SOURCE_PARSEL_TABLE: ${SOURCE_PARSEL_TABLE:-tk_parsel}
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
